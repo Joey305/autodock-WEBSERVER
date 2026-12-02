@@ -183,13 +183,20 @@ def _validate_vina_parameters(
 
 
 def inspect_pdbqt_complexity(path: str) -> dict:
-    """Read inexpensive PDBQT complexity signals for legacy/external inputs."""
+    """Read inexpensive PDBQT complexity and coordinate-quality signals."""
     atom_count, torsdof = 0, None
+    coordinates = []
+    geometry_error = ""
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if line.startswith(("ATOM", "HETATM")):
                     atom_count += 1
+                    if len(line) >= 54:
+                        try:
+                            coordinates.append((float(line[30:38]), float(line[38:46]), float(line[46:54])))
+                        except ValueError:
+                            geometry_error = "unparseable atom coordinates"
                 elif line.startswith("TORSDOF"):
                     try:
                         torsdof = int(line.split()[1])
@@ -197,22 +204,31 @@ def inspect_pdbqt_complexity(path: str) -> dict:
                         pass
     except OSError:
         pass
-    return {"atom_count": atom_count, "torsdof": torsdof}
+    if not geometry_error:
+        for first, left in enumerate(coordinates):
+            for second in range(first + 1, len(coordinates)):
+                right = coordinates[second]
+                if sum((a - b) ** 2 for a, b in zip(left, right)) < 0.40 ** 2:
+                    geometry_error = f"overlapping atoms {first + 1}/{second + 1} (<0.40 A)"
+                    break
+            if geometry_error:
+                break
+    return {"atom_count": atom_count, "torsdof": torsdof, "geometry_error": geometry_error}
 
 
 def filter_pdbqt_ligands(ligand_files: list[str], *, max_atoms: int, max_torsions: int,
                          allow_large_ligands: bool = False) -> tuple[list[str], list[dict]]:
-    """Defense-in-depth guard for PDBQT files not made by conformer generation."""
-    if allow_large_ligands:
-        return list(ligand_files), []
+    """Reject malformed PDBQT inputs; size limits are optional, geometry is not."""
     eligible, excluded = [], []
     for path in ligand_files:
         complexity = inspect_pdbqt_complexity(path)
         reasons = []
-        if complexity["atom_count"] > max_atoms:
+        if not allow_large_ligands and complexity["atom_count"] > max_atoms:
             reasons.append(f"atom_count {complexity['atom_count']} exceeds limit {max_atoms}")
-        if complexity["torsdof"] is not None and complexity["torsdof"] > max_torsions:
+        if not allow_large_ligands and complexity["torsdof"] is not None and complexity["torsdof"] > max_torsions:
             reasons.append(f"torsdof {complexity['torsdof']} exceeds limit {max_torsions}")
+        if complexity["geometry_error"]:
+            reasons.append(f"invalid PDBQT geometry: {complexity['geometry_error']}")
         if reasons:
             excluded.append({"path": path, **complexity, "reasons": reasons})
         else:

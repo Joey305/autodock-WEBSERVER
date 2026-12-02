@@ -352,6 +352,7 @@ def embed_and_optimize(mol: Chem.Mol, num_confs: int) -> Tuple[Chem.Mol, List[in
     ))
 
     accepted_conf_ids = []
+    rejected_geometry_reasons = []
 
     for cid in conf_ids:
         # Optimize best-effort
@@ -363,25 +364,14 @@ def embed_and_optimize(mol: Chem.Mol, num_confs: int) -> Tuple[Chem.Mol, List[in
         except Exception:
             pass
 
-        # Geometry sanity check
-        try:
-            conf = mol.GetConformer(int(cid))
-            coords = np.array([
-                [
-                    conf.GetAtomPosition(i).x,
-                    conf.GetAtomPosition(i).y,
-                    conf.GetAtomPosition(i).z,
-                ]
-                for i in range(mol.GetNumAtoms())
-            ])
+        valid, reason = validate_conformer_geometry(mol, int(cid))
+        if valid:
+            accepted_conf_ids.append(int(cid))
+        else:
+            rejected_geometry_reasons.append(reason)
 
-            centroid = coords.mean(axis=0)
-            dists = np.linalg.norm(coords - centroid, axis=1)
-
-            if np.all(dists < 50.0):
-                accepted_conf_ids.append(int(cid))
-        except Exception:
-            continue
+    if conf_ids and not accepted_conf_ids:
+        print(f"⚠️ All generated conformers failed geometry validation: {rejected_geometry_reasons[0]}")
 
     # Repack accepted conformers into a clean molecule with clean IDs
     clean = Chem.Mol(mol)
@@ -392,6 +382,74 @@ def embed_and_optimize(mol: Chem.Mol, num_confs: int) -> Tuple[Chem.Mol, List[in
         clean.AddConformer(Chem.Conformer(conf), assignId=True)
 
     return clean, [c.GetId() for c in clean.GetConformers()]
+
+
+def validate_conformer_geometry(mol: Chem.Mol, conf_id: int) -> Tuple[bool, str]:
+    """Reject collapsed atoms and implausible bonded distances before docking.
+
+    ETKDG can return a coordinate set even when its force-field refinement does
+    not support a molecule (notably hypervalent sulfur/phosphorus).  A centroid
+    check cannot detect that failure: the atoms may all be near the centroid
+    while bonded atoms are several angstroms apart.  This deliberately uses
+    broad element-aware covalent-radius bounds so normal organic and halogen
+    chemistry passes while unusable geometries are stopped before PDBQT export.
+    """
+    if mol is None or mol.GetNumConformers() == 0:
+        return False, "no conformer coordinates"
+    try:
+        conf = mol.GetConformer(int(conf_id))
+        coords = np.array([
+            [conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
+            for i in range(mol.GetNumAtoms())
+        ])
+    except Exception as exc:
+        return False, f"could not read conformer coordinates: {exc}"
+
+    if not np.isfinite(coords).all():
+        return False, "non-finite conformer coordinates"
+
+    heavy = [atom.GetIdx() for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1]
+    for pos, first in enumerate(heavy):
+        for second in heavy[pos + 1:]:
+            distance = float(np.linalg.norm(coords[first] - coords[second]))
+            if distance < 0.40:
+                return False, f"overlapping heavy atoms {first + 1}/{second + 1} ({distance:.3f} A)"
+
+    table = Chem.GetPeriodicTable()
+    for bond in mol.GetBonds():
+        first, second = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        distance = float(np.linalg.norm(coords[first] - coords[second]))
+        radius_sum = table.GetRcovalent(mol.GetAtomWithIdx(first).GetAtomicNum()) + table.GetRcovalent(mol.GetAtomWithIdx(second).GetAtomicNum())
+        lower = max(0.35, 0.45 * radius_sum)
+        upper = max(2.20, 1.75 * radius_sum)
+        if distance < lower or distance > upper:
+            return False, (
+                f"implausible bonded distance {first + 1}-{second + 1} "
+                f"({distance:.3f} A; allowed {lower:.3f}-{upper:.3f} A)"
+            )
+    return True, ""
+
+
+def validate_pdbqt_geometry(path: Path, expected_heavy_atoms: int) -> Tuple[bool, str]:
+    """Validate OpenBabel's PDBQT export before it becomes a docking input."""
+    coords = []
+    try:
+        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("ATOM", "HETATM")):
+                coords.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+    except (OSError, ValueError) as exc:
+        return False, f"could not parse PDBQT coordinates: {exc}"
+    if len(coords) < expected_heavy_atoms:
+        return False, f"PDBQT has {len(coords)} atoms; expected at least {expected_heavy_atoms} heavy atoms"
+    points = np.asarray(coords, dtype=float)
+    if not np.isfinite(points).all():
+        return False, "PDBQT contains non-finite coordinates"
+    for first in range(len(points)):
+        for second in range(first + 1, len(points)):
+            distance = float(np.linalg.norm(points[first] - points[second]))
+            if distance < 0.40:
+                return False, f"PDBQT has overlapping atoms {first + 1}/{second + 1} ({distance:.3f} A)"
+    return True, ""
 
 
 
@@ -820,6 +878,18 @@ def generate_poses(task):
                     "tmp_sdf_file": str(sdf_path.relative_to(tmp_dir)),
                 }
 
+                geometry_ok, geometry_warning = validate_conformer_geometry(conf_mol, int(cid))
+                if not geometry_ok:
+                    print(f"❌ {ligand_variant}: rejected invalid conformer geometry: {geometry_warning}")
+                    manifest_rows.append(
+                        build_ligand_state_metadata(
+                            **manifest_kwargs,
+                            generation_status="failed_geometry",
+                            generation_warning=geometry_warning,
+                        )
+                    )
+                    continue
+
                 # Write SDF conformer
                 try:
                     Chem.MolToMolFile(conf_mol, str(sdf_path), confId=int(cid))
@@ -864,6 +934,24 @@ def generate_poses(task):
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL
                     )
+                    pdbqt_ok, pdbqt_warning = validate_pdbqt_geometry(
+                        pdbqt_path,
+                        expected_heavy_atoms=conf_mol.GetNumHeavyAtoms(),
+                    )
+                    if not pdbqt_ok:
+                        try:
+                            pdbqt_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        print(f"❌ {ligand_variant}: rejected invalid PDBQT geometry: {pdbqt_warning}")
+                        manifest_rows.append(
+                            build_ligand_state_metadata(
+                                **manifest_kwargs,
+                                generation_status="failed_geometry",
+                                generation_warning=pdbqt_warning,
+                            )
+                        )
+                        continue
                     written += 1
                     manifest_rows.append(
                         build_ligand_state_metadata(
