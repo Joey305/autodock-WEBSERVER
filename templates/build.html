@@ -60,6 +60,16 @@
   .builder-page .viewer-shell{min-width:0}
   .builder-page .box-controls .input-group,
   .builder-page .prep-controls .input-group{min-width:0}
+  .builder-page .prep-settings{
+    border:1px solid color-mix(in srgb,var(--app-brand) 42%,var(--app-border));
+    border-radius:12px;
+    background:color-mix(in srgb,var(--app-surface-2) 78%,transparent);
+    padding:.85rem;
+  }
+  .builder-page .prep-option-grid{display:grid;grid-template-columns:repeat(4,minmax(170px,1fr));gap:.7rem}
+  .builder-page .prep-option-grid .input-group{width:100%}
+  .builder-page .prep-option-grid .input-group-text{min-width:84px;justify-content:center;font-weight:700}
+  .builder-page .prep-help{line-height:1.5}
   .builder-page .mode-card{min-height:100%}
   @media (max-width: 767.98px){
     .builder-page{margin-left:-.25rem;margin-right:-.25rem}
@@ -76,6 +86,8 @@
       width:100%;max-width:none!important;border-radius:.5rem!important
     }
     .builder-page .input-group.responsive-stack > .input-group-text{justify-content:center}
+    .builder-page .prep-option-grid{grid-template-columns:1fr}
+    .builder-page .prep-option-grid .input-group-text{min-width:104px}
     .builder-page .box-controls .input-group{display:grid;grid-template-columns:auto minmax(0,1fr);width:100%}
     .builder-page .box-controls .input-group > .form-control,
     .builder-page .box-controls .input-group > .form-select{max-width:none!important;min-width:0}
@@ -222,9 +234,9 @@
         <div class="fw-semibold mb-1">Chains to remove</div>
         <div id="miniChains" class="mb-2 small text-muted">Open a receptor to populate…</div>
 
-        <div class="prep-controls row g-2">
-          <div class="col-md-6">
-            <div class="input-group responsive-stack">
+        <div class="prep-settings mt-3">
+          <div class="prep-option-grid">
+            <div class="input-group">
               <span class="input-group-text">Backend</span>
               <select id="backend" class="form-select">
                 <option value="auto" selected>auto</option>
@@ -232,6 +244,8 @@
                 <option value="meeko">meeko</option>
                 <option value="mgl">MGLTools</option>
               </select>
+            </div>
+            <div class="input-group">
               <span class="input-group-text">Fallback</span>
               <select id="fallback" class="form-select" title="Fallbacks are explicit and every output is quality-checked.">
                 <option value="none" selected>none</option>
@@ -239,8 +253,12 @@
                 <option value="openbabel">Open Babel export</option>
                 <option value="repair_meeko">repair + Meeko</option>
               </select>
+            </div>
+            <div class="input-group">
               <span class="input-group-text">Repair pH</span>
               <input id="repairPh" class="form-control" type="number" min="0" max="14" step="0.1" value="7.4" aria-label="Repair protonation pH">
+            </div>
+            <div class="input-group">
               <span class="input-group-text">AltLoc</span>
               <select id="altloc" class="form-select">
                 <option value="collapse" selected>collapse</option>
@@ -249,7 +267,7 @@
             </div>
           </div>
         </div>
-        <div class="form-text mt-2">“repair + Meeko” rebuilds missing atoms inside existing residues, adds hydrogens at the selected pH, and relaxes the structure before retrying Meeko. It does not model missing residue stretches. Open Babel is a compatibility fallback only; all outputs are quality-checked.</div>
+        <div class="form-text prep-help mt-2">Meeko is the default receptor preparer. “repair + Meeko” rebuilds missing atoms inside existing residues, adds hydrogens at the selected pH, and relaxes the structure before retrying Meeko. It does not model missing residue stretches. Open Babel remains available as a compatibility fallback; all outputs are quality-checked.</div>
 
         <div class="prep-action-row d-flex align-items-center gap-2 mt-3 flex-wrap">
           <button id="btnPrepCurrent" class="btn btn-primary"><i class="bi bi-gear"></i> Prepare Protein</button>
@@ -1375,6 +1393,20 @@ function doneLog(isBatch){
   const badge = isBatch ? $('#runStatusBatch') : $('#runStatusSingle');
   badge.classList.remove('text-bg-info'); badge.classList.add('text-bg-success'); badge.textContent='PDBQT ready';
 }
+async function prepErrorMessage(resp){
+  const raw=await resp.text();
+  try{
+    const payload=JSON.parse(raw);
+    const details=payload.details||{};
+    const attempts=(details.attempts||[]).map(a=>{
+      const reason=a.error || (a.returncode !== undefined ? `exit ${a.returncode}` : '') || (a.quality?.errors||[]).join('; ');
+      return reason ? `${a.backend}: ${reason}` : a.backend;
+    }).filter(Boolean);
+    return `${payload.message || 'Protein preparation failed.'}${attempts.length ? `\n\nAttempts:\n${attempts.join('\n')}` : ''}`;
+  }catch(_){
+    return 'Protein preparation failed unexpectedly. Please retry and contact support with the job ID if it persists.';
+  }
+}
 $('#btnPrepCurrent').onclick = startPrepSingle;
 $('#btnPrepAll').onclick     = startPrepBatch;
 
@@ -1394,7 +1426,7 @@ async function startPrepSingle(){
   fd.append('pdbqt_only','true'); fd.append('keep_clean_pdb','false'); fd.append('write_summary','false');
 
   const resp=await fetch('/api/prep/start',{method:'POST', body:fd});
-  if(!resp.ok){ alert('Failed to start 3a (single): '+await resp.text()); return; }
+  if(!resp.ok){ alert('Protein preparation failed:\n\n'+await prepErrorMessage(resp)); return; }
   toast('Protein preparation started');
   showLogArea(false);
   pollPrep(false);
@@ -1415,7 +1447,7 @@ async function startPrepBatch(){
   fd.append('pdbqt_only','true'); fd.append('keep_clean_pdb','false'); fd.append('write_summary','false');
 
   const resp=await fetch('/api/prep/start',{method:'POST', body:fd});
-  if(!resp.ok){ alert('Failed to start 3a (batch): '+await resp.text()); return; }
+  if(!resp.ok){ alert('Protein preparation failed:\n\n'+await prepErrorMessage(resp)); return; }
   toast('Batch protein preparation started');
   showLogArea(true);
   await gateLigandsAndBuild(true);

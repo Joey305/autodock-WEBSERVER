@@ -87,13 +87,13 @@ AutoDock-Vina PrepServer makes these preparation stages explicit. Each step has 
 * Workspace-based file organization
 * Receptor upload or RCSB PDB fetch
 * Docking box center saving by XYZ coordinates or resolver-supported methods
-* Open Babel-based receptor PDBQT preparation
+* Meeko-based receptor PDBQT preparation with validated, explicit fallbacks
 * Ligand upload from `.sdf`, `.smi`, `.smiles`, `.csv`, ZIP, or folder-style inputs
 * Portable package generation for local/non-HPC workflows
 * Optional LSF-oriented package generation for scheduler-based environments
 * Downloadable ZIP artifacts
 * JSON status endpoints for workflow automation
-* Clear error responses for missing receptors, incomplete centers, missing ligands, missing Open Babel, or conversion failures
+* Clear error responses for missing receptors, incomplete centers, missing ligands, unavailable preparation tools, or conversion failures
 * Documented Vina CLI installation path for running downloaded packages
 
 ---
@@ -1620,7 +1620,7 @@ AutoDock-Vina PrepServer can be deployed as a standard Flask application in envi
 
 * Python
 * writable temporary storage
-* Open Babel for receptor conversion
+* Meeko for receptor preparation; Open Babel for compatibility exports and ligand conversion
 * optional AutoDock Vina for local execution workflows
 * a web dyno/process runner such as Gunicorn
 
@@ -1629,7 +1629,7 @@ Production-style deployments should:
 * configure a strong `PORTAL_SECRET`
 * set `PORTAL_TMP` to a writable path
 * avoid storing confidential data on public deployments
-* confirm `obabel` works before enabling receptor preparation
+* confirm Meeko is installed before enabling receptor preparation; verify Open Babel when using ligand extraction or the compatibility fallback
 * gate public access if anonymous uploads are not intended
 * clean old `/tmp` workspaces periodically if persistent storage is used
 

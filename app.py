@@ -1418,6 +1418,13 @@ def create_app() -> Flask:
                     attempts.append({"backend": kind, "error": exc.message, "details": exc.details})
                     logf.write(f"[WARN] Repair fallback failed: {exc.message}\n")
                     continue
+                except Exception as exc:
+                    # Repair libraries may reject an unusual topology.  Turn that
+                    # into a normal, traceable preparation failure rather than an
+                    # uncaught HTML 500 response from the web endpoint.
+                    attempts.append({"backend": kind, "error": str(exc)})
+                    logf.write(f"[WARN] Repair fallback failed unexpectedly: {exc}\n")
+                    continue
                 command = [*base_command, "--read_pdb", str(repaired_path), "--write_pdbqt", str(out_path)]
             elif kind == "openbabel":
                 command = [*base_command, str(cleaned_path), "-O", str(out_path), "-xr"]
