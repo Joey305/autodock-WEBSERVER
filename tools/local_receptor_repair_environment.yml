@@ -1,0 +1,9 @@
+name: receptor-repair
+channels: [conda-forge]
+dependencies:
+  - python=3.11
+  - openmm
+  - pdbfixer
+  - pip
+  - pip:
+      - meeko

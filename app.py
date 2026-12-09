@@ -1476,6 +1476,26 @@ def create_app() -> Flask:
             500,
         )
 
+    def _build_local_repair_pack(ws: Path, receptor_rel: str, payload: Dict[str, Any]) -> Path:
+        """Create a self-contained download for memory-intensive local repair."""
+        raw_hets = payload.get("remove_het_csv") or payload.get("remove_hets") or "all"
+        remove_all_hets = str(raw_hets).lower() == "all"
+        remove_hets = [] if remove_all_hets else [str(x).strip().upper() for x in (raw_hets if isinstance(raw_hets, list) else str(raw_hets).split(",")) if str(x).strip()]
+        raw_chains = payload.get("remove_chains_csv") or payload.get("remove_chains") or ""
+        remove_chains = [str(x).strip().upper() for x in (raw_chains if isinstance(raw_chains, list) else str(raw_chains).split(",")) if str(x).strip()]
+        altloc = payload.get("altloc", "collapse")
+        source = _ensure_receptor_pdb_snapshot(ws, receptor_rel, altloc_mode=altloc)
+        cleaned = ws / f"{Path(receptor_rel).stem}_local_repair_input.pdb"
+        _clean_pdb(source, cleaned, remove_hets, remove_chains, remove_all_hets, altloc)
+        bundle = ws / f"{Path(receptor_rel).stem}_local_repair_pack.zip"
+        readme = """# Local receptor repair pack\n\nRun this on a workstation, not the public web service.\n\n```bash\nconda env create -f environment.yml\nconda activate receptor-repair\npython repair_receptor.py input_receptor.pdb --ph 7.4\n```\n\nUpload the resulting `input_receptor_repaired.pdb` back to PrepServer, reuse the same docking center, select Meeko, then build the normal docking package. The script intentionally does not model missing residue stretches.\n"""
+        with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(cleaned, "input_receptor.pdb")
+            archive.write(APP_ROOT / "tools" / "local_receptor_repair.py", "repair_receptor.py")
+            archive.write(APP_ROOT / "tools" / "local_receptor_repair_environment.yml", "environment.yml")
+            archive.writestr("README.md", readme)
+        return bundle
+
 
 
 
@@ -3042,6 +3062,27 @@ def create_app() -> Flask:
             return _v1_ok(_prepare_workspace_receptors_for_api(jobname, ws, payload))
         except CenterResolutionError as exc:
             return _v1_error(exc.error, exc.message, exc.status_code, exc.details)
+
+    @app.post("/api/v1/workspaces/<jobname>/prep/local-repair-pack")
+    @login_required
+    def api_v1_local_repair_pack(jobname: str):
+        ws = _ws(jobname)
+        if not ws.exists():
+            return _v1_error("workspace_missing", f"Workspace {jobname} does not exist.", 404)
+        payload = _json_payload()
+        st = _load_state(ws)
+        rel, source = _resolve_receptor_for_api(ws, st, payload)
+        if not rel or source is None:
+            return _v1_error("receptor_not_found", "Select one uploaded receptor for the local repair pack.", 404)
+        try:
+            bundle = _build_local_repair_pack(ws, rel, payload)
+        except Exception as exc:
+            return _v1_error("local_repair_pack_failed", "Could not create the local repair pack.", 500, {"exception": str(exc)})
+        return _v1_ok({
+            "receptor": Path(rel).name,
+            "artifact": bundle.name,
+            "download_url": url_for("api_v1_download", jobname=jobname, path=bundle.name),
+        })
 
     @app.get("/api/v1/workspaces/<jobname>/prep/status")
     @login_required

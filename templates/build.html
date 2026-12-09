@@ -271,6 +271,7 @@
 
         <div class="prep-action-row d-flex align-items-center gap-2 mt-3 flex-wrap">
           <button id="btnPrepCurrent" class="btn btn-primary"><i class="bi bi-gear"></i> Prepare Protein</button>
+          <button id="btnLocalRepairPack" class="btn btn-outline-info" type="button"><i class="bi bi-download"></i> Download Local Repair Pack</button>
           <span id="runStatusSingle" class="badge text-bg-secondary d-none">queued…</span>
         </div>
 
@@ -1409,6 +1410,18 @@ async function prepErrorMessage(resp){
 }
 $('#btnPrepCurrent').onclick = startPrepSingle;
 $('#btnPrepAll').onclick     = startPrepBatch;
+$('#btnLocalRepairPack').onclick = async () => {
+  if(!currentRel){ alert('Open a receptor first'); return; }
+  const het=$$('#miniHet input.het-mini:checked').map(i=>i.value);
+  const chains=$$('#miniChains input.chain-mini:checked').map(i=>i.value);
+  const response=await fetch(`/api/v1/workspaces/${encodeURIComponent(jobname)}/prep/local-repair-pack`,{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({receptor:currentRel,remove_hets:het.length?het:'all',remove_chains:chains,altloc:$('#altloc').value})
+  });
+  if(!response.ok){ alert('Could not create the local repair pack.'); return; }
+  const payload=await response.json();
+  window.location.href=payload.data.download_url;
+};
 
 async function startPrepSingle(){
   if(!currentRel){ alert('Open a receptor first'); return; }
