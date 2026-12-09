@@ -251,7 +251,7 @@
                 <option value="none" selected>none</option>
                 <option value="alternate">other preparers</option>
                 <option value="openbabel">Open Babel export</option>
-                <option value="repair_meeko">repair → Meeko → Open Babel</option>
+                <option value="repair_meeko">repair/local → Meeko → Open Babel</option>
               </select>
             </div>
             <div class="input-group">
@@ -267,7 +267,7 @@
             </div>
           </div>
         </div>
-        <div class="form-text prep-help mt-2">Meeko is the default receptor preparer. The repair fallback rebuilds missing atoms inside existing residues, adds hydrogens at the selected pH, and retries Meeko. If that still fails, it performs a protonated, Gasteiger-charged Open Babel compatibility export. It does not model missing residue stretches. Every output is quality-checked and the backend used is recorded.</div>
+        <div class="form-text prep-help mt-2">Meeko is the default receptor preparer. On local or larger deployments, the repair fallback rebuilds missing atoms inside existing residues, adds hydrogens at the selected pH, and retries Meeko. On this memory-constrained hosted service, it safely proceeds to a protonated, Gasteiger-charged Open Babel compatibility export instead. Every output is quality-checked and the backend used is recorded.</div>
 
         <div class="prep-action-row d-flex align-items-center gap-2 mt-3 flex-wrap">
           <button id="btnPrepCurrent" class="btn btn-primary"><i class="bi bi-gear"></i> Prepare Protein</button>

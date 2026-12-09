@@ -1335,13 +1335,15 @@ def create_app() -> Flask:
             if executable:
                 candidates.append(("openbabel", [executable], None))
         elif fallback == "repair_meeko":
-            meeko_kind, meeko_command, meeko_env = _resolve_receptor_preparer("meeko")
-            if meeko_kind and meeko_command:
-                candidates.append(("meeko_repaired", meeko_command, meeko_env))
+            if not os.environ.get("DYNO"):
+                meeko_kind, meeko_command, meeko_env = _resolve_receptor_preparer("meeko")
+                if meeko_kind and meeko_command:
+                    candidates.append(("meeko_repaired", meeko_command, meeko_env))
             executable = shutil.which("obabel")
             if executable:
                 # The final compatibility step is deliberately explicit in the
-                # UI/API fallback setting and is recorded in the response.
+                # UI/API fallback setting and is recorded in the response. On
+                # Heroku it also avoids PDBFixer's large-structure memory use.
                 candidates.append(("openbabel", [executable], None))
         return candidates
 

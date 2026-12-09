@@ -293,6 +293,11 @@ Gasteiger-charged Open Babel compatibility export only if Meeko still fails, or
 plausible nitrogen types, and polar hydrogens; an invalid compatibility export is
 rejected rather than returned for docking.
 
+On the public Heroku service, repair of a large receptor is skipped to keep the web
+dyno within its memory limit; `repair_meeko` therefore proceeds directly to the
+same validated Open Babel compatibility step after Meeko fails. The response's
+`preparations[].backend` field always identifies the backend that produced the output.
+
 Poll:
 
 ```bash
