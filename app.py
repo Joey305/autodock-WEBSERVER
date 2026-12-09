@@ -3,7 +3,7 @@
 # ==============================
 from __future__ import annotations
 
-import os, json, time, csv, subprocess, re, shutil, io, zipfile, uuid, stat
+import os, sys, json, time, csv, subprocess, re, shutil, io, zipfile, uuid, stat, importlib.util
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
@@ -1190,7 +1190,7 @@ def create_app() -> Flask:
                         continue
 
                     if altloc and altloc_mode == "collapse":
-                        key = (line[12:16].strip(), resname, chain)
+                        key = (line[12:16].strip(), resname, chain, line[22:26].strip(), line[26].strip())
                         if key in seen_altlocs:
                             continue
                         seen_altlocs[key] = True
@@ -1224,6 +1224,232 @@ def create_app() -> Flask:
 
         with open(out_path, "w") as fout:
             fout.writelines(new_lines)
+
+    def _resolve_receptor_preparer(prefer: str = "auto") -> Tuple[Optional[str], Optional[List[str]], Optional[Dict[str, str]]]:
+        """Resolve only a receptor-aware PDBQT preparer; never substitute Open Babel."""
+        prefer = (prefer or "auto").strip().lower()
+
+        def meeko():
+            executable = shutil.which("mk_prepare_receptor.py")
+            return ("meeko", [executable], None) if executable else (None, None, None)
+
+        def adt_module():
+            try:
+                installed = importlib.util.find_spec("AutoDockTools.Utilities24.prepare_receptor4") is not None
+            except ModuleNotFoundError:
+                installed = False
+            if installed:
+                return ("adt_module", [sys.executable, "-m", "AutoDockTools.Utilities24.prepare_receptor4"], None)
+            return None, None, None
+
+        def adt_local():
+            script = APP_ROOT / "AutoDockTools_py3" / "AutoDockTools" / "Utilities24" / "prepare_receptor4.py"
+            if not script.exists():
+                return None, None, None
+            env = os.environ.copy()
+            adt_root = str(APP_ROOT / "AutoDockTools_py3")
+            env["PYTHONPATH"] = adt_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            return "adt_local", [sys.executable, str(script)], env
+
+        def mgl():
+            executable = shutil.which("prepare_receptor4.py")
+            return ("mgltools", [executable], None) if executable else (None, None, None)
+
+        choices = {
+            "auto": (meeko, adt_module, adt_local, mgl),
+            "meeko": (meeko,),
+            "adt": (adt_module, adt_local),
+            "mgl": (mgl,),
+        }
+        if prefer not in choices:
+            return None, None, None
+        for candidate in choices[prefer]:
+            kind, command, env = candidate()
+            if kind:
+                return kind, command, env
+        return None, None, None
+
+    def _inspect_receptor_pdbqt(path: Path) -> Dict[str, Any]:
+        """Reject the known Open-Babel-style empty-charge/typing failure mode."""
+        atoms = []
+        for raw in path.read_text(errors="replace").splitlines():
+            if not raw.startswith(("ATOM", "HETATM")):
+                continue
+            fields = raw.split()
+            if len(fields) < 2:
+                continue
+            atom_name = raw[12:16].strip() or fields[2]
+            try:
+                charge = float(raw[70:76].strip())
+            except ValueError:
+                try:
+                    charge = float(fields[-2])
+                except (IndexError, ValueError):
+                    charge = 0.0
+            atom_type = raw[77:].strip().split()[0] if raw[77:].strip() else (fields[-1] if fields else "")
+            atoms.append((atom_name, charge, atom_type))
+
+        errors: List[str] = []
+        warnings: List[str] = []
+        if not atoms:
+            errors.append("PDBQT contains no ATOM/HETATM records.")
+        if atoms and all(abs(charge) < 1e-6 for _, charge, _ in atoms):
+            errors.append("All PDBQT partial charges are zero.")
+
+        nitrogens = [(name, atom_type) for name, _, atom_type in atoms if name.upper().startswith("N")]
+        na_nitrogen_count = sum(atom_type.upper() == "NA" for _, atom_type in nitrogens)
+        if len(nitrogens) >= 10 and na_nitrogen_count == 0:
+            errors.append("No nitrogen atoms were typed NA, which is not chemically credible for a protein receptor.")
+        if len(nitrogens) >= 10 and na_nitrogen_count / len(nitrogens) >= 0.95:
+            errors.append("Nearly all nitrogen atoms were typed NA, which is not chemically credible for a protein receptor.")
+
+        polar_atoms = [atom_type.upper() for _, _, atom_type in atoms if atom_type.upper() in {"N", "NA", "OA", "SA"}]
+        hydrogens = [atom_type.upper() for _, _, atom_type in atoms if atom_type.upper() in {"HD", "HS"}]
+        if len(polar_atoms) >= 10 and not hydrogens:
+            errors.append("No polar hydrogens were written despite a protein-sized set of polar atoms.")
+
+        return {
+            "atom_count": len(atoms),
+            "polar_hydrogen_count": len(hydrogens),
+            "nonzero_charge_count": sum(abs(charge) >= 1e-6 for _, charge, _ in atoms),
+            "nitrogen_count": len(nitrogens),
+            "na_nitrogen_count": na_nitrogen_count,
+            "warnings": warnings,
+            "errors": errors,
+        }
+
+    def _preparation_candidates(backend: str, fallback: str) -> List[Tuple[str, List[str], Optional[Dict[str, str]]]]:
+        """Return explicitly authorized preparer candidates, in execution order."""
+        kind, command, env = _resolve_receptor_preparer(backend)
+        if not kind or not command:
+            return []
+        candidates = [(kind, command, env)]
+        fallback = (fallback or "none").strip().lower()
+        if fallback == "alternate":
+            for alternate_backend in ("meeko", "adt", "mgl"):
+                alt_kind, alt_command, alt_env = _resolve_receptor_preparer(alternate_backend)
+                if alt_kind and alt_command and alt_kind not in {item[0] for item in candidates}:
+                    candidates.append((alt_kind, alt_command, alt_env))
+        elif fallback == "openbabel":
+            executable = shutil.which("obabel")
+            if executable:
+                candidates.append(("openbabel", [executable], None))
+        elif fallback == "repair_meeko":
+            meeko_kind, meeko_command, meeko_env = _resolve_receptor_preparer("meeko")
+            if meeko_kind and meeko_command:
+                candidates.append(("meeko_repaired", meeko_command, meeko_env))
+        return candidates
+
+    def _repair_receptor_for_meeko(cleaned_path: Path, repaired_path: Path, ph: float, logf) -> Dict[str, Any]:
+        """Repair missing atoms, protonate, and relax a receptor before a Meeko retry."""
+        try:
+            from pdbfixer import PDBFixer
+            from openmm import LangevinMiddleIntegrator, LocalEnergyMinimizer, unit
+            from openmm.app import ForceField, NoCutoff, PDBFile, Simulation
+        except ImportError as exc:
+            raise CenterResolutionError(
+                "receptor_repair_unavailable",
+                "The repair fallback requires PDBFixer and OpenMM, which are not installed.",
+                {"exception": str(exc)},
+                500,
+            ) from exc
+
+        logf.write(f"Repair fallback: rebuilding missing heavy atoms and adding hydrogens at pH {ph:.2f}.\n")
+        fixer = PDBFixer(filename=str(cleaned_path))
+        fixer.findMissingResidues()
+        skipped_missing_residue_stretches = len(fixer.missingResidues)
+        # Do not model unresolved loops or termini: only repair atoms within existing residues.
+        fixer.missingResidues = {}
+        fixer.findNonstandardResidues()
+        fixer.replaceNonstandardResidues()
+        fixer.findMissingAtoms()
+        missing_atom_count = sum(len(atoms) for atoms in fixer.missingAtoms.values())
+        fixer.addMissingAtoms()
+        fixer.addMissingHydrogens(ph)
+
+        forcefield = ForceField("amber14-all.xml")
+        system = forcefield.createSystem(fixer.topology, nonbondedMethod=NoCutoff, constraints=None)
+        integrator = LangevinMiddleIntegrator(300 * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds)
+        simulation = Simulation(fixer.topology, system, integrator)
+        simulation.context.setPositions(fixer.positions)
+        LocalEnergyMinimizer.minimize(simulation.context, maxIterations=100)
+        positions = simulation.context.getState(getPositions=True).getPositions()
+        with repaired_path.open("w") as handle:
+            PDBFile.writeFile(fixer.topology, positions, handle, keepIds=True)
+        logf.write(
+            f"Repair fallback complete: rebuilt {missing_atom_count} missing heavy atoms; "
+            f"left {skipped_missing_residue_stretches} missing-residue stretches unmodeled; "
+            f"wrote {repaired_path.name}.\n"
+        )
+        return {
+            "pH": ph,
+            "missing_atoms_rebuilt": missing_atom_count,
+            "missing_residue_stretches_unmodeled": skipped_missing_residue_stretches,
+            "repaired_pdb": str(repaired_path),
+        }
+
+    def _prepare_receptor_pdbqt(cleaned_path: Path, out_path: Path, backend: str, fallback: str,
+                                repair_ph: Any, logf) -> Dict[str, Any]:
+        """Prepare and validate one receptor, trying only explicitly enabled fallbacks."""
+        candidates = _preparation_candidates(backend, fallback)
+        if not candidates:
+            raise CenterResolutionError(
+                "receptor_backend_unavailable",
+                f"Requested receptor-preparation backend '{backend}' is unavailable. Install Meeko or select an installed ADT/MGLTools backend.",
+                {"backend": backend},
+                500,
+            )
+        attempts: List[Dict[str, Any]] = []
+        repair_summary: Optional[Dict[str, Any]] = None
+        try:
+            ph = float(repair_ph)
+        except (TypeError, ValueError) as exc:
+            raise CenterResolutionError("invalid_repair_ph", "Repair pH must be a number between 0 and 14.", status_code=400) from exc
+        if not 0.0 <= ph <= 14.0:
+            raise CenterResolutionError("invalid_repair_ph", "Repair pH must be between 0 and 14.", status_code=400)
+        for kind, base_command, backend_env in candidates:
+            if kind == "meeko":
+                command = [*base_command, "--read_pdb", str(cleaned_path), "--write_pdbqt", str(out_path)]
+            elif kind == "meeko_repaired":
+                repaired_path = cleaned_path.with_name(f"{cleaned_path.stem}_repaired.pdb")
+                try:
+                    repair_summary = _repair_receptor_for_meeko(cleaned_path, repaired_path, ph, logf)
+                except CenterResolutionError as exc:
+                    attempts.append({"backend": kind, "error": exc.message, "details": exc.details})
+                    logf.write(f"[WARN] Repair fallback failed: {exc.message}\n")
+                    continue
+                command = [*base_command, "--read_pdb", str(repaired_path), "--write_pdbqt", str(out_path)]
+            elif kind == "openbabel":
+                command = [*base_command, str(cleaned_path), "-O", str(out_path), "-xr"]
+            else:
+                command = [*base_command, "-r", str(cleaned_path), "-o", str(out_path), "-A", "checkhydrogens"]
+            logf.write(f"Using receptor backend: {kind}\n")
+            logf.write(f"Running: {' '.join(command)}\n")
+            try:
+                result = subprocess.run(command, stdout=logf, stderr=subprocess.STDOUT, env=backend_env)
+            except OSError as exc:
+                attempts.append({"backend": kind, "error": str(exc)})
+                logf.write(f"[WARN] {kind} could not start: {exc}\n")
+                continue
+            if result.returncode != 0 or not out_path.exists():
+                attempts.append({"backend": kind, "returncode": result.returncode})
+                out_path.unlink(missing_ok=True)
+                logf.write(f"[WARN] {kind} did not produce a usable PDBQT.\n")
+                continue
+            quality = _inspect_receptor_pdbqt(out_path)
+            logf.write(f"PDBQT quality control: {json.dumps(quality, sort_keys=True)}\n")
+            if not quality["errors"]:
+                return {"backend": kind, "quality": quality, "attempts": attempts, "repair": repair_summary}
+            attempts.append({"backend": kind, "quality": quality})
+            out_path.unlink(missing_ok=True)
+            logf.write(f"[WARN] {kind} output failed chemical-quality checks.\n")
+
+        raise CenterResolutionError(
+            "invalid_receptor_pdbqt",
+            "No selected receptor-preparation backend produced a chemically valid PDBQT.",
+            {"backend": backend, "fallback": fallback, "attempts": attempts},
+            500,
+        )
 
 
 
@@ -1648,11 +1874,13 @@ def create_app() -> Flask:
         ]
 
         altloc_mode = f.get("altloc", "collapse")
+        backend = f.get("backend", "auto")
+        fallback = f.get("fallback", "none")
+        repair_ph = f.get("repair_ph", "7.4")
 
         out_dir = (rec_dir.parent / "Receptors_PDBQT").resolve()
         log_path = (ws / "prep3a.log").resolve()
         out_dir.mkdir(exist_ok=True)
-
         with open(log_path, "w") as logf:
             for r in recs:
                 in_path = _ensure_receptor_pdb_snapshot(ws, r["rel"], altloc_mode=altloc_mode)
@@ -1688,17 +1916,10 @@ def create_app() -> Flask:
                         },
                     }), 500
 
-                cmd = ["obabel", str(cleaned_path), "-O", str(out_path), "-xr"]
-                logf.write(f"Running: {' '.join(cmd)}\n")
-
                 try:
-                    result = subprocess.run(
-                        cmd,
-                        stdout=logf,
-                        stderr=subprocess.STDOUT,
-                    )
-                except FileNotFoundError:
-                    logf.write("[ERROR] obabel executable was not found on PATH.\n")
+                    _prepare_receptor_pdbqt(cleaned_path, out_path, backend, fallback, repair_ph, logf)
+                except CenterResolutionError as exc:
+                    logf.write(f"[ERROR] {exc.message}\n")
                     st["prep_job"] = {
                         "pid": None,
                         "log": str(log_path),
@@ -1707,53 +1928,9 @@ def create_app() -> Flask:
                     _save_state(ws, st)
                     return jsonify({
                         "ok": False,
-                        "error": "obabel_missing",
-                        "message": "Open Babel CLI executable `obabel` is not installed or not available on PATH.",
-                        "details": {
-                            "cmd": cmd,
-                            "log": str(log_path),
-                            "hint": "Install Open Babel on Heroku using an Aptfile or another buildpack/system dependency method.",
-                        },
-                    }), 500
-                except Exception as exc:
-                    logf.write(f"[ERROR] Failed to run obabel: {exc}\n")
-                    st["prep_job"] = {
-                        "pid": None,
-                        "log": str(log_path),
-                        "out_dir": str(out_dir),
-                    }
-                    _save_state(ws, st)
-                    return jsonify({
-                        "ok": False,
-                        "error": "obabel_execution_failed",
-                        "message": "Open Babel execution failed unexpectedly.",
-                        "details": {
-                            "cmd": cmd,
-                            "log": str(log_path),
-                            "exception": str(exc),
-                        },
-                    }), 500
-
-                if result.returncode != 0 or not out_path.exists():
-                    logf.write(f"[ERROR] Failed to convert {in_path}\n")
-                    st["prep_job"] = {
-                        "pid": None,
-                        "log": str(log_path),
-                        "out_dir": str(out_dir),
-                    }
-                    _save_state(ws, st)
-                    return jsonify({
-                        "ok": False,
-                        "error": "receptor_conversion_failed",
-                        "message": f"Failed to convert receptor {Path(r['rel']).name} to PDBQT.",
-                        "details": {
-                            "cmd": cmd,
-                            "returncode": result.returncode,
-                            "input": str(in_path),
-                            "cleaned": str(cleaned_path),
-                            "output": str(out_path),
-                            "log": str(log_path),
-                        },
+                        "error": exc.error,
+                        "message": exc.message,
+                        "details": {**exc.details, "log": str(log_path)},
                     }), 500
 
         st["prep_job"] = {
@@ -1817,6 +1994,9 @@ def create_app() -> Flask:
         ]
 
         altloc_mode = f.get("altloc", "collapse")
+        backend = f.get("backend", "auto")
+        fallback = f.get("fallback", "none")
+        repair_ph = f.get("repair_ph", "7.4")
 
         out_dir = (rec_dir.parent / "Receptors_PDBQT").resolve()
         log_path = (ws / "prep3a.log").resolve()
@@ -1859,75 +2039,17 @@ def create_app() -> Flask:
             }), 500
 
         with open(log_path, "a") as logf:
-            cmd = ["obabel", str(cleaned_path), "-O", str(out_path), "-xr"]
-            logf.write(f"Running: {' '.join(cmd)}\n")
-
             try:
-                result = subprocess.run(
-                    cmd,
-                    stdout=logf,
-                    stderr=subprocess.STDOUT,
-                )
-            except FileNotFoundError:
-                logf.write("[ERROR] obabel executable was not found on PATH.\n")
-                st["prep_job"] = {
-                    "pid": None,
-                    "log": str(log_path),
-                    "out_dir": str(out_dir),
-                }
+                _prepare_receptor_pdbqt(cleaned_path, out_path, backend, fallback, repair_ph, logf)
+            except CenterResolutionError as exc:
+                logf.write(f"[ERROR] {exc.message}\n")
+                st["prep_job"] = {"pid": None, "log": str(log_path), "out_dir": str(out_dir)}
                 _save_state(ws, st)
-
                 return jsonify({
                     "ok": False,
-                    "error": "obabel_missing",
-                    "message": "Open Babel CLI executable `obabel` is not installed or not available on PATH.",
-                    "details": {
-                        "cmd": cmd,
-                        "log": str(log_path),
-                        "hint": "Install Open Babel on Heroku using an Aptfile or another buildpack/system dependency method.",
-                    },
-                }), 500
-            except Exception as exc:
-                logf.write(f"[ERROR] Failed to run obabel: {exc}\n")
-                st["prep_job"] = {
-                    "pid": None,
-                    "log": str(log_path),
-                    "out_dir": str(out_dir),
-                }
-                _save_state(ws, st)
-
-                return jsonify({
-                    "ok": False,
-                    "error": "obabel_execution_failed",
-                    "message": "Open Babel execution failed unexpectedly.",
-                    "details": {
-                        "cmd": cmd,
-                        "log": str(log_path),
-                        "exception": str(exc),
-                    },
-                }), 500
-
-            if result.returncode != 0 or not out_path.exists():
-                logf.write(f"[ERROR] Failed to convert {in_path}\n")
-                st["prep_job"] = {
-                    "pid": None,
-                    "log": str(log_path),
-                    "out_dir": str(out_dir),
-                }
-                _save_state(ws, st)
-
-                return jsonify({
-                    "ok": False,
-                    "error": "receptor_conversion_failed",
-                    "message": f"Failed to convert receptor {name} to PDBQT.",
-                    "details": {
-                        "cmd": cmd,
-                        "returncode": result.returncode,
-                        "input": str(in_path),
-                        "cleaned": str(cleaned_path),
-                        "output": str(out_path),
-                        "log": str(log_path),
-                    },
+                    "error": exc.error,
+                    "message": exc.message,
+                    "details": {**exc.details, "log": str(log_path)},
                 }), 500
 
         st["prep_job"] = {
@@ -2509,10 +2631,14 @@ def create_app() -> Flask:
             else [x.strip().upper() for x in str(raw_chains).split(",") if x.strip()]
         )
         altloc_mode = payload.get("altloc", "collapse")
+        backend = payload.get("backend", "auto")
+        fallback = payload.get("fallback", "none")
+        repair_ph = payload.get("repair_ph", "7.4")
         rec_dir = ensure_subdir(ws, "Receptors")
         out_dir = (rec_dir.parent / "Receptors_PDBQT").resolve()
         log_path = (ws / "prep3a.log").resolve()
         out_dir.mkdir(exist_ok=True)
+        preparations: List[Dict[str, Any]] = []
 
         with open(log_path, "w") as logf:
             for r in recs:
@@ -2520,39 +2646,29 @@ def create_app() -> Flask:
                 cleaned_path = ws / f"{Path(r['rel']).stem}_clean.pdb"
                 out_path = out_dir / Path(r["rel"]).with_suffix(".pdbqt").name
                 _clean_pdb(in_path, cleaned_path, remove_hets, remove_chains, remove_all_hets, altloc_mode)
-                cmd = ["obabel", str(cleaned_path), "-O", str(out_path), "-xr"]
-                logf.write(f"Running: {' '.join(cmd)}\n")
-
                 try:
-                    result = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT)
-                except FileNotFoundError as exc:
+                    result = _prepare_receptor_pdbqt(cleaned_path, out_path, backend, fallback, repair_ph, logf)
+                    preparations.append({"receptor": Path(r["rel"]).name, **result})
+                except CenterResolutionError as exc:
                     st["prep_job"] = {"pid": None, "log": str(log_path), "out_dir": str(out_dir)}
                     _save_state(ws, st)
-                    raise CenterResolutionError(
-                        "obabel_missing",
-                        "Open Babel CLI executable `obabel` is not installed or not available on PATH.",
-                        {
-                            "cmd": cmd,
-                            "log": str(log_path),
-                            "hint": "Install Open Babel on Heroku using an Aptfile or another buildpack/system dependency method.",
-                        },
-                        500,
-                    ) from exc
+                    raise CenterResolutionError(exc.error, exc.message, {**exc.details, "log": str(log_path)}, exc.status_code) from exc
 
-                if result.returncode != 0 or not out_path.exists():
-                    st["prep_job"] = {"pid": None, "log": str(log_path), "out_dir": str(out_dir)}
-                    _save_state(ws, st)
-                    raise CenterResolutionError(
-                        "receptor_conversion_failed",
-                        f"Failed to convert receptor {Path(r['rel']).name} to PDBQT.",
-                        {"cmd": cmd, "returncode": result.returncode, "log": str(log_path)},
-                        500,
-                    )
-
-        st["prep_job"] = {"pid": None, "log": str(log_path), "out_dir": str(out_dir)}
+        st["prep_job"] = {
+            "pid": None,
+            "log": str(log_path),
+            "out_dir": str(out_dir),
+            "preparations": preparations,
+        }
         _mark_prepped_from_output(ws, st, out_dir)
         _save_state(ws, st)
-        return {"jobname": jobname, "done": True, "out_dir": str(out_dir), "log": str(log_path)}
+        return {
+            "jobname": jobname,
+            "done": True,
+            "out_dir": str(out_dir),
+            "log": str(log_path),
+            "preparations": preparations,
+        }
 
     def _apply_curated_ligands_for_api(ws: Path, library_key: str) -> Dict[str, Any]:
         curated = _curated_ligand_source(library_key)

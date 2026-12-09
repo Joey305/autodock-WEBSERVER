@@ -142,11 +142,18 @@ class HeadlessApiContractTests(unittest.TestCase):
         )
         self.assertEqual(upload.status_code, 200, upload.get_data(as_text=True))
 
-        def fake_run(cmd, stdout=None, stderr=None, text=None):
+        commands = []
+
+        def fake_run(cmd, stdout=None, stderr=None, text=None, **kwargs):
+            commands.append(cmd)
             if "-osdf" in cmd:
                 Path(cmd[-1]).write_text("DR7\n  OpenAI\n\nM  END\n$$$$\n", encoding="utf-8")
             else:
-                Path(cmd[3]).write_text("RECEPTOR PDBQT\n", encoding="utf-8")
+                output = cmd[cmd.index("--write_pdbqt") + 1] if "--write_pdbqt" in cmd else cmd[cmd.index("-o") + 1]
+                Path(output).write_text(
+                    "ATOM      1  CA  GLY A   1       1.000   2.000   3.000  0.00  0.00    0.100 C \n",
+                    encoding="utf-8",
+                )
             return self.app_module.subprocess.CompletedProcess(cmd, 0, "", "")
 
         with patch("app.subprocess.run", side_effect=fake_run):
@@ -168,6 +175,8 @@ class HeadlessApiContractTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["data"]["center"]["center"], [11.0, 21.0, 31.0])
         self.assertTrue(Path(payload["data"]["artifact"]["zip"]).exists())
+        receptor_command = next(command for command in commands if "--write_pdbqt" in command)
+        self.assertIn("mk_prepare_receptor.py", receptor_command[0])
 
 
 if __name__ == "__main__":

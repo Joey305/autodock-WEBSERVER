@@ -12,4 +12,7 @@ pandas
 matplotlib
 gunicorn
 gemmi
-Biopython 
+Biopython
+meeko
+pdbfixer
+openmm

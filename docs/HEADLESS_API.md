@@ -23,7 +23,7 @@ The API is additive. Existing browser routes under `/api/...` and the `/build` w
 | POST | `/api/v1/workspaces/<jobname>/centers/resolve` | Compute a center without saving it. |
 | POST | `/api/v1/workspaces/<jobname>/centers/save` | Compute and save a center to `vina_centers.csv`. |
 | GET | `/api/v1/workspaces/<jobname>/centers` | List saved centers. |
-| POST | `/api/v1/workspaces/<jobname>/prep/start` | Run receptor preparation using the existing conversion path. |
+| POST | `/api/v1/workspaces/<jobname>/prep/start` | Prepare and chemically validate receptor PDBQT files. |
 | GET | `/api/v1/workspaces/<jobname>/prep/status` | Read receptor-prep status and log tail. |
 | POST | `/api/v1/workspaces/<jobname>/ligands/upload` | Upload ligand file, ZIP, or folder-style multipart files. |
 | POST | `/api/v1/workspaces/<jobname>/ligands/extract` | Extract a selected receptor HETATM instance into `Ligands/` as SDF. |
@@ -281,8 +281,16 @@ After centers are saved for every receptor:
 ```bash
 curl -s -X POST "$BASE/api/v1/workspaces/$JOB/prep/start" \
   -H "Content-Type: application/json" \
-  -d '{"remove_hets":["HOH"],"remove_chains":[],"altloc":"collapse"}'
+  -d '{"remove_hets":["HOH"],"remove_chains":[],"altloc":"collapse","backend":"auto","fallback":"none"}'
 ```
+
+`backend` accepts `auto` (Meeko first), `meeko`, `adt`, or `mgl`. A failed primary
+preparer stops by default. Set `fallback` to `alternate` to try another installed
+receptor-aware preparer, `repair_meeko` to rebuild missing atoms in existing residues,
+protonate at `repair_ph` (default `7.4`), relax, and retry Meeko, or `openbabel` only
+for a compatibility export. Every generated PDBQT is checked for nonzero charges,
+plausible nitrogen types, and polar hydrogens; an invalid compatibility export is
+rejected rather than returned for docking.
 
 Poll:
 

@@ -232,6 +232,15 @@
                 <option value="meeko">meeko</option>
                 <option value="mgl">MGLTools</option>
               </select>
+              <span class="input-group-text">Fallback</span>
+              <select id="fallback" class="form-select" title="Fallbacks are explicit and every output is quality-checked.">
+                <option value="none" selected>none</option>
+                <option value="alternate">other preparers</option>
+                <option value="openbabel">Open Babel export</option>
+                <option value="repair_meeko">repair + Meeko</option>
+              </select>
+              <span class="input-group-text">Repair pH</span>
+              <input id="repairPh" class="form-control" type="number" min="0" max="14" step="0.1" value="7.4" aria-label="Repair protonation pH">
               <span class="input-group-text">AltLoc</span>
               <select id="altloc" class="form-select">
                 <option value="collapse" selected>collapse</option>
@@ -240,6 +249,7 @@
             </div>
           </div>
         </div>
+        <div class="form-text mt-2">“repair + Meeko” rebuilds missing atoms inside existing residues, adds hydrogens at the selected pH, and relaxes the structure before retrying Meeko. It does not model missing residue stretches. Open Babel is a compatibility fallback only; all outputs are quality-checked.</div>
 
         <div class="prep-action-row d-flex align-items-center gap-2 mt-3 flex-wrap">
           <button id="btnPrepCurrent" class="btn btn-primary"><i class="bi bi-gear"></i> Prepare Protein</button>
@@ -1378,6 +1388,8 @@ async function startPrepSingle(){
   fd.append('remove_het_csv', het.length ? het.join(',') : 'all');
   fd.append('remove_chains_csv', ch.join(','));
   fd.append('backend', $('#backend').value);
+  fd.append('fallback', $('#fallback').value);
+  fd.append('repair_ph', $('#repairPh').value);
   fd.append('altloc', $('#altloc').value);
   fd.append('pdbqt_only','true'); fd.append('keep_clean_pdb','false'); fd.append('write_summary','false');
 
@@ -1397,6 +1409,8 @@ async function startPrepBatch(){
   fd.append('remove_het_csv', hetSet.size? [...hetSet].join(',') : 'all');
   fd.append('remove_chains_csv', [...chainSet].join(','));
   fd.append('backend', $('#backend').value);
+  fd.append('fallback', $('#fallback').value);
+  fd.append('repair_ph', $('#repairPh').value);
   fd.append('altloc', $('#altloc').value);
   fd.append('pdbqt_only','true'); fd.append('keep_clean_pdb','false'); fd.append('write_summary','false');
 
