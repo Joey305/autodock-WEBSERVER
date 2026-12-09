@@ -287,8 +287,9 @@ curl -s -X POST "$BASE/api/v1/workspaces/$JOB/prep/start" \
 `backend` accepts `auto` (Meeko first), `meeko`, `adt`, or `mgl`. A failed primary
 preparer stops by default. Set `fallback` to `alternate` to try another installed
 receptor-aware preparer, `repair_meeko` to rebuild missing atoms in existing residues,
-protonate at `repair_ph` (default `7.4`), relax, and retry Meeko, or `openbabel` only
-for a compatibility export. Every generated PDBQT is checked for nonzero charges,
+protonate at `repair_ph` (default `7.4`), retry Meeko, then use a protonated,
+Gasteiger-charged Open Babel compatibility export only if Meeko still fails, or
+`openbabel` only for the same compatibility export. Every generated PDBQT is checked for nonzero charges,
 plausible nitrogen types, and polar hydrogens; an invalid compatibility export is
 rejected rather than returned for docking.
 

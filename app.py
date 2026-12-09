@@ -1338,6 +1338,11 @@ def create_app() -> Flask:
             meeko_kind, meeko_command, meeko_env = _resolve_receptor_preparer("meeko")
             if meeko_kind and meeko_command:
                 candidates.append(("meeko_repaired", meeko_command, meeko_env))
+            executable = shutil.which("obabel")
+            if executable:
+                # The final compatibility step is deliberately explicit in the
+                # UI/API fallback setting and is recorded in the response.
+                candidates.append(("openbabel", [executable], None))
         return candidates
 
     def _repair_receptor_for_meeko(cleaned_path: Path, repaired_path: Path, ph: float, logf) -> Dict[str, Any]:
@@ -1367,13 +1372,21 @@ def create_app() -> Flask:
         fixer.addMissingAtoms()
         fixer.addMissingHydrogens(ph)
 
-        forcefield = ForceField("amber14-all.xml")
-        system = forcefield.createSystem(fixer.topology, nonbondedMethod=NoCutoff, constraints=None)
-        integrator = LangevinMiddleIntegrator(300 * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds)
-        simulation = Simulation(fixer.topology, system, integrator)
-        simulation.context.setPositions(fixer.positions)
-        LocalEnergyMinimizer.minimize(simulation.context, maxIterations=100)
-        positions = simulation.context.getState(getPositions=True).getPositions()
+        if os.environ.get("DYNO"):
+            # An AMBER system for a large receptor exceeds the memory budget of
+            # Heroku's web dyno.  Keep the repair bounded there; Meeko is still
+            # tried, and the explicitly requested Open Babel compatibility
+            # fallback can then take over if necessary.
+            positions = fixer.positions
+            logf.write("Repair fallback: skipped AMBER relaxation on Heroku's memory-constrained web dyno.\n")
+        else:
+            forcefield = ForceField("amber14-all.xml")
+            system = forcefield.createSystem(fixer.topology, nonbondedMethod=NoCutoff, constraints=None)
+            integrator = LangevinMiddleIntegrator(300 * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds)
+            simulation = Simulation(fixer.topology, system, integrator)
+            simulation.context.setPositions(fixer.positions)
+            LocalEnergyMinimizer.minimize(simulation.context, maxIterations=100)
+            positions = simulation.context.getState(getPositions=True).getPositions()
         with repaired_path.open("w") as handle:
             PDBFile.writeFile(fixer.topology, positions, handle, keepIds=True)
         logf.write(
@@ -1427,7 +1440,10 @@ def create_app() -> Flask:
                     continue
                 command = [*base_command, "--read_pdb", str(repaired_path), "--write_pdbqt", str(out_path)]
             elif kind == "openbabel":
-                command = [*base_command, str(cleaned_path), "-O", str(out_path), "-xr"]
+                command = [
+                    *base_command, str(cleaned_path), "-O", str(out_path), "-xr",
+                    "-p", f"{ph:.2f}", "--partialcharge", "gasteiger",
+                ]
             else:
                 command = [*base_command, "-r", str(cleaned_path), "-o", str(out_path), "-A", "checkhydrogens"]
             logf.write(f"Using receptor backend: {kind}\n")
