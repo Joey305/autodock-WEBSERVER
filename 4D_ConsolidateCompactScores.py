@@ -23,6 +23,7 @@ from pathlib import Path
 
 
 FRAME_RE = re.compile(r"IE1_(Site[BC]_frame\d+)")
+STATE_SUFFIX_RE = re.compile(r"_p\d+_t\d+_c\d+$", re.IGNORECASE)
 
 
 def args():
@@ -52,6 +53,22 @@ def float_or_none(value):
         return None
 
 
+def parent_identity(row):
+    """Return the original/base compound ID and metadata from a compact row."""
+    metadata = {}
+    raw_metadata = row.get("LigandMetadataJSON") or ""
+    if raw_metadata:
+        try:
+            metadata = json.loads(raw_metadata)
+        except (TypeError, ValueError):
+            metadata = {}
+    variant = (row.get("LigandVariant") or row.get("Ligand") or "").strip()
+    parent = (metadata.get("Ligand") or metadata.get("LigandBase") or "").strip()
+    if not parent:
+        parent = STATE_SUFFIX_RE.sub("", variant)
+    return parent, variant, metadata
+
+
 def main() -> None:
     ns = args()
     input_files = list(source_files(ns.results_root))
@@ -71,7 +88,7 @@ def main() -> None:
                 source_row_counts[str(csv_path)] += 1
                 if (row.get("Status") or "").lower() != "success":
                     continue
-                ligand = (row.get("Ligand") or row.get("LigandBase") or "").strip()
+                ligand, variant, metadata = parent_identity(row)
                 affinity = float_or_none(row.get("Binding_Affinity"))
                 if not ligand or affinity is None:
                     continue
@@ -83,16 +100,18 @@ def main() -> None:
                         "Frame": frame,
                         "Ligand": ligand,
                         "BestAffinity": affinity,
-                        "LigandVariant": (row.get("LigandVariant") or "").strip(),
+                        "LigandVariant": variant,
                         "Pose": (row.get("Pose") or "").strip(),
                         "PDB_ID": (row.get("PDB_ID") or "").strip(),
                         "ResolvedReceptor": (row.get("ResolvedReceptor") or "").strip(),
+                        "CanonicalSMILES": (metadata.get("CanonicalSMILES") or metadata.get("IsomericSMILES") or "").strip(),
+                        "SourceLigandID": (metadata.get("SourceLigandID") or ligand).strip(),
                         "SourceCSV": str(csv_path),
                     }
 
     ns.outdir.mkdir(parents=True, exist_ok=True)
     frame_path = ns.outdir / "frame_best_scores.csv"
-    fieldnames = ["Frame", "Ligand", "BestAffinity", "LigandVariant", "Pose", "PDB_ID", "ResolvedReceptor", "SourceCSV"]
+    fieldnames = ["Frame", "Ligand", "BestAffinity", "LigandVariant", "Pose", "PDB_ID", "ResolvedReceptor", "CanonicalSMILES", "SourceLigandID", "SourceCSV"]
     with frame_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
@@ -145,6 +164,53 @@ def main() -> None:
     ids_path = ns.outdir / f"top{ns.top}_ligand_ids.txt"
     ids_path.write_text("\n".join(str(row["Ligand"]) for row in top_rows) + "\n", encoding="utf-8")
 
+    # Build a frame-specific Top-100 list and its union.  A parent compound
+    # appears once per frame at most, irrespective of its docked states.
+    top_per_frame = []
+    union = {}
+    for frame in frames:
+        frame_rows = [record for record in best.values() if record["Frame"] == frame]
+        frame_rows.sort(key=lambda record: (float(record["BestAffinity"]), str(record["Ligand"])))
+        for rank, record in enumerate(frame_rows[:100], start=1):
+            entry = dict(record)
+            entry["FrameRank"] = rank
+            top_per_frame.append(entry)
+            compound = union.setdefault(str(record["Ligand"]), {
+                "Ligand": record["Ligand"],
+                "CanonicalSMILES": record["CanonicalSMILES"],
+                "SourceLigandID": record["SourceLigandID"],
+                "SelectedFromFrames": [],
+                "BestFrameRank": rank,
+            })
+            compound["SelectedFromFrames"].append(frame)
+            compound["BestFrameRank"] = min(int(compound["BestFrameRank"]), rank)
+            compound[frame + "_BestAffinity"] = record["BestAffinity"]
+            compound[frame + "_BestVariant"] = record["LigandVariant"]
+
+    top100_fields = ["Frame", "FrameRank", "Ligand", "BestAffinity", "LigandVariant", "CanonicalSMILES", "SourceLigandID", "Pose", "PDB_ID", "ResolvedReceptor", "SourceCSV"]
+    with (ns.outdir / "top100_per_frame_redock_manifest.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=top100_fields)
+        writer.writeheader()
+        writer.writerows(top_per_frame)
+
+    union_rows = list(union.values())
+    for row in union_rows:
+        row["SelectedFromFrames"] = ";".join(sorted(row["SelectedFromFrames"]))
+    union_rows.sort(key=lambda row: (int(row["BestFrameRank"]), str(row["Ligand"])))
+    union_fields = ["UnionRank", "Ligand", "CanonicalSMILES", "SourceLigandID", "SelectedFromFrames", "BestFrameRank"]
+    for frame in frames:
+        union_fields.extend([frame + "_BestAffinity", frame + "_BestVariant"])
+    for rank, row in enumerate(union_rows, start=1):
+        row["UnionRank"] = rank
+    union_path = ns.outdir / "top400_union_redock_manifest.csv"
+    with union_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=union_fields)
+        writer.writeheader()
+        writer.writerows(union_rows)
+    (ns.outdir / "top400_union_ligand_ids.txt").write_text(
+        "\n".join(str(row["Ligand"]) for row in union_rows) + "\n", encoding="utf-8"
+    )
+
     metadata = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "results_root": str(ns.results_root.resolve()),
@@ -155,6 +221,8 @@ def main() -> None:
         "unique_ligand_frame_records": len(best),
         "unique_ligands_ranked": len(ranking_rows),
         "top_count": len(top_rows),
+        "top100_per_frame_count": len(top_per_frame),
+        "top100_union_compound_count": len(union_rows),
         "require_all_frames": ns.require_all_frames,
         "ranking": "coverage descending, mean frame-best affinity ascending, worst-frame-best affinity ascending, overall best affinity ascending",
         "source_files": {path: count for path, count in sorted(source_row_counts.items())},
