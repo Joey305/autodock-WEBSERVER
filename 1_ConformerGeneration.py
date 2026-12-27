@@ -25,8 +25,24 @@ try:
     from dimorphite_dl import protonate_smiles
     HAVE_DIMORPHITE = True
 except Exception:
-    protonate_smiles = None
-    HAVE_DIMORPHITE = False
+    # dimorphite_dl 1.x (the Python 3.9-compatible release on Pegasus) has
+    # the same functionality behind its DimorphiteDL class rather than the
+    # 2.x protonate_smiles convenience function.
+    try:
+        from dimorphite_dl import DimorphiteDL
+
+        def protonate_smiles(smiles, *, ph_min, ph_max, precision, max_variants):
+            return DimorphiteDL(
+                min_ph=ph_min,
+                max_ph=ph_max,
+                pka_precision=precision,
+                max_variants=max_variants,
+            ).protonate(smiles)
+
+        HAVE_DIMORPHITE = True
+    except Exception:
+        protonate_smiles = None
+        HAVE_DIMORPHITE = False
 
 
 # ----------------- CLI -----------------
