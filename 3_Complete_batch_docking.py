@@ -837,6 +837,25 @@ def _completed_compact_jobs(path: Path) -> set[tuple[str, str, str]]:
         }
 
 
+def _completed_trace_jobs(path: Path) -> set[tuple[str, str, str]]:
+    """Return successful full-output jobs recorded in the TSV memory trace.
+
+    Full-output runs retain one ``out.pdbqt`` per docking, but historically the
+    runner only consulted ``compact_results.csv`` when resuming.  The trace is
+    the durable, append-only record already written for full-output runs, so it
+    is the correct source for skipping successful work after a wall-timeout or
+    an intentionally interrupted batch.
+    """
+    if not path.is_file():
+        return set()
+    with path.open(newline="", encoding="utf-8") as handle:
+        return {
+            (row.get("receptor", ""), row.get("ligand", ""), row.get("seed", ""))
+            for row in csv.DictReader(handle, delimiter="\t")
+            if row.get("status") == "success"
+        }
+
+
 def _failed_compact_jobs(path: Path) -> set[tuple[str, str, str]]:
     if not path.is_file():
         return set()
@@ -1129,7 +1148,7 @@ def parse_args():
     )
     ap.add_argument(
         "--memory-trace",
-        help="Write one TSV record per completed docking with peak Vina RSS and elapsed time.",
+        help="Write one TSV record per completed docking with peak Vina RSS and elapsed time (default: <results-dir>/vina_memory_trace.tsv).",
     )
     ap.add_argument(
         "--reserve_cores",
@@ -1457,8 +1476,12 @@ def main():
     compact_completion_path = Path(results_dir) / "compact_completion.json"
     compact_progress_path = Path(results_dir) / "vina_progress.json"
     retained_manifest_path = Path(results_dir) / "compact_retained_poses.json"
-    memory_trace_path = Path(args.memory_trace) if args.memory_trace else None
+    # Always keep a durable trace.  This makes full-output runs resumable even
+    # when callers omit the optional flag; an explicit path remains supported
+    # for scheduler/campaign layouts that share a trace across invocations.
+    memory_trace_path = Path(args.memory_trace) if args.memory_trace else Path(results_dir) / "vina_memory_trace.tsv"
     completed_jobs = _completed_compact_jobs(compact_results_path) if args.compact_results else set()
+    full_trace_jobs = _completed_trace_jobs(memory_trace_path) if memory_trace_path and not args.compact_results else set()
     failed_jobs = _failed_compact_jobs(compact_failures_path) if args.compact_results else set()
     # Successful compact jobs are skipped on resume; failed jobs are retried.
     # They remain terminal evidence until that retry completes, which keeps a
@@ -1481,6 +1504,31 @@ def main():
         print(f"♻️  Compact resume: skipping {len(completed_jobs)} completed docking jobs.", flush=True)
     elif replay_completed_for_retention:
         print("♻️  Compact resume: replaying completed dockings to reconstruct requested retained poses.", flush=True)
+    elif full_trace_jobs:
+        # Full-output mode has no compact CSV to consult.  Use the append-only
+        # memory trace, but require the retained pose file to still exist so a
+        # manually deleted/corrupted output is rerun instead of being skipped.
+        original_job_count = len(jobs)
+        resumable_jobs = set()
+        for job in jobs:
+            trace_keys = {
+                _job_key(job),
+                (str(job["pdbid"]), str(job["ligand"]), str(job["seed"])),
+            }
+            if not trace_keys.intersection(full_trace_jobs):
+                continue
+            output_path = Path(job["output_pdbqt"])
+            try:
+                if output_path.is_file() and output_path.stat().st_size > 0:
+                    resumable_jobs.add(_job_key(job))
+            except OSError:
+                pass
+        jobs = [job for job in jobs if _job_key(job) not in resumable_jobs]
+        print(
+            f"♻️  Full-output resume: skipping {original_job_count - len(jobs)} "
+            "successful dockings from the memory trace.",
+            flush=True,
+        )
 
     progress_bar(0, len(jobs), successes=0, failures=0)
 
@@ -1530,7 +1578,7 @@ def main():
                 run_log.flush()
                 if trace_handle:
                     trace_handle.write(
-                        f"{job['ligand']}\t{job['pdbid']}\t{job['seed']}\t"
+                        f"{job['ligand']}\t{job['resolved_receptor']}\t{job['seed']}\t"
                         f"{telemetry['peak_rss_mb']:.1f}\t{telemetry['elapsed_seconds']:.1f}\t"
                         f"{'success' if ok else 'failed'}\t{str(telemetry['reason']).replace(chr(9), ' ')}\n"
                     )
